@@ -5,14 +5,15 @@
     - Noclip
     - Uçma (Fly – F tuşu)
     - Infinite Jump (B tuşu ile toggle, sürekli zıplama)
-    - Auto BunnyHop (Boşluk tutarak zemine değdiğinde zıplama)
+    - Auto BunnyHop (EVADE OPTIMIZE - Ramp Boost)
+    - Air Strafe (Havada WASD kontrolü)
     - Oyuncu Highlight (UI üzerinden seçim)
     - Full Bright (Tam Parlaklık)
     - Vibrant Colors (Sadece UI ile kontrol, doygunluk ve kontrast)
     - Kontrol Paneli UI (Kavo UI)
     - Betiği tamamen kapatma butonu
 
-    Versiyon: Final-Entegre + FullBright + VibrantColors (Tuş Atamasız)
+    Versiyon: EVADE-OPTIMIZED
 ]]--
 
 repeat task.wait() until game:IsLoaded()
@@ -25,15 +26,16 @@ local Lighting = game:GetService("Lighting")
 local player = Players.LocalPlayer
 
 --// VARIABLES
-getgenv().WalkSpeedValue = 16
+getgenv().WalkSpeedValue = 30
 getgenv().SpeedEnabled = false
 getgenv().AntiSlide = false
 getgenv().FlyEnabled = false
 getgenv().NoclipEnabled = false
-getgenv().InfiniteJumpEnabled = false          -- B tuşu ile kontrol edilecek
-getgenv().BHopEnabled = true                   -- Başlangıçta açık (Auto BunnyHop)
-getgenv().FullBrightEnabled = false            -- Full Bright başlangıçta kapalı
-getgenv().VibrantColorsEnabled = false         -- Vibrant Colors başlangıçta kapalı
+getgenv().InfiniteJumpEnabled = false
+getgenv().BHopEnabled = true
+getgenv().AirStrafeEnabled = false
+getgenv().FullBrightEnabled = false
+getgenv().VibrantColorsEnabled = false
 
 --// STATE & CONNECTIONS
 local currentRoot = nil
@@ -44,8 +46,16 @@ local flyToggleConn = nil
 local charAddedConn = nil
 local noclipConnection = nil
 local jumpRequestConn = nil
-local bhopConn = nil           
+local bhopConn = nil
+local bhopLoop = nil
+local airStrafeLoop = nil
 local bhopSpacePressed = false
+
+--// BHOP & AIR STRAFE SETTINGS
+local bhopDebounce = false
+local bhopRate = 0.15
+local lastJumpTime = 0
+local rampBoostMultiplier = 1.35
 
 --// FLY STATE
 local flying = false
@@ -71,22 +81,30 @@ local originalLighting = {
 }
 
 --// VIBRANT COLORS STATE
-local originalColorCorrection = {
-    Enabled = Lighting.ColorCorrection.Enabled,
-    Saturation = Lighting.ColorCorrection.Saturation,
-    Contrast = Lighting.ColorCorrection.Contrast,
+local originalColorCorrection = nil
+
+-- ColorCorrection oluştur/al
+if not Lighting:FindFirstChildOfClass("ColorCorrectionEffect") then
+    local cc = Instance.new("ColorCorrectionEffect")
+    cc.Parent = Lighting
+end
+
+originalColorCorrection = {
+    Enabled = Lighting.ColorCorrectionEffect.Enabled,
+    Saturation = Lighting.ColorCorrectionEffect.Saturation,
+    Contrast = Lighting.ColorCorrectionEffect.Contrast,
 }
 
 local function applyVibrantColors()
-    Lighting.ColorCorrection.Enabled = true
-    Lighting.ColorCorrection.Saturation = 0.8
-    Lighting.ColorCorrection.Contrast = 0.4
+    Lighting.ColorCorrectionEffect.Enabled = true
+    Lighting.ColorCorrectionEffect.Saturation = 0.8
+    Lighting.ColorCorrectionEffect.Contrast = 0.4
 end
 
 local function removeVibrantColors()
-    Lighting.ColorCorrection.Enabled = originalColorCorrection.Enabled
-    Lighting.ColorCorrection.Saturation = originalColorCorrection.Saturation
-    Lighting.ColorCorrection.Contrast = originalColorCorrection.Contrast
+    Lighting.ColorCorrectionEffect.Enabled = originalColorCorrection.Enabled
+    Lighting.ColorCorrectionEffect.Saturation = originalColorCorrection.Saturation
+    Lighting.ColorCorrectionEffect.Contrast = originalColorCorrection.Contrast
 end
 
 local function applyFullBright()
@@ -119,21 +137,151 @@ local function revertFullBright()
     end
 end
 
---// ==================== AUTO BUNNYHOP ====================
+--// ==================== AIR STRAFE (EVADE) ====================
+local function setupAirStrafe()
+    if airStrafeLoop then
+        airStrafeLoop:Disconnect()
+        airStrafeLoop = nil
+    end
+    
+    if getgenv().AirStrafeEnabled then
+        airStrafeLoop = RunService.Heartbeat:Connect(function()
+            if not getgenv().AirStrafeEnabled or not currentHum or not currentRoot then
+                if airStrafeLoop then
+                    airStrafeLoop:Disconnect()
+                    airStrafeLoop = nil
+                end
+                return
+            end
+            
+            local state = currentHum:GetState()
+            
+            -- Sadece havadayken
+            if state == Enum.HumanoidStateType.Freefall then
+                local moveDir = currentHum.MoveDirection
+                
+                if moveDir.Magnitude > 0 then
+                    local cam = workspace.CurrentCamera
+                    local velocity = currentRoot.AssemblyLinearVelocity
+                    
+                    -- Kamera yönüne göre hareket
+                    local strafeForce = (cam.CFrame.LookVector * moveDir.Z + cam.CFrame.RightVector * moveDir.X) * 35
+                    
+                    currentRoot.AssemblyLinearVelocity = Vector3.new(
+                        velocity.X + strafeForce.X * 0.05,
+                        velocity.Y,
+                        velocity.Z + strafeForce.Z * 0.05
+                    )
+                end
+            end
+        end)
+    end
+end
+
+--// ==================== AUTO BUNNYHOP (EVADE RAMP BOOST) ====================
+local function isGrounded()
+    if not currentHum or not currentRoot then return false end
+    
+    local state = currentHum:GetState()
+    
+    -- Havadayken false döndür
+    if state == Enum.HumanoidStateType.Freefall or 
+       state == Enum.HumanoidStateType.Flying then
+        return false
+    end
+    
+    -- FloorMaterial kontrolü (Evade için önemli)
+    if currentHum.FloorMaterial == Enum.Material.Air then
+        return false
+    end
+    
+    -- Raycast ile zemin kontrolü
+    local rayParams = RaycastParams.new()
+    rayParams.FilterDescendantsInstances = {player.Character}
+    rayParams.FilterType = Enum.RaycastFilterType.Blacklist
+    rayParams.IgnoreWater = true
+    
+    local rayOrigin = currentRoot.Position
+    local rayDirection = Vector3.new(0, -3.5, 0)
+    
+    local rayResult = workspace:Raycast(rayOrigin, rayDirection, rayParams)
+    
+    return rayResult ~= nil
+end
+
+local function applyRampBoost()
+    if not currentRoot then return end
+    
+    local currentVelocity = currentRoot.AssemblyLinearVelocity
+    
+    -- Yukarı yönlü hareket varsa (rampa) boost uygula
+    if currentVelocity.Y > 2 then
+        local boostedVelocity = Vector3.new(
+            currentVelocity.X * rampBoostMultiplier,
+            currentVelocity.Y * 1.1,
+            currentVelocity.Z * rampBoostMultiplier
+        )
+        currentRoot.AssemblyLinearVelocity = boostedVelocity
+    end
+end
+
 local function setupBHop()
     if bhopConn then
         bhopConn:Disconnect()
         bhopConn = nil
     end
+    
+    if bhopLoop then
+        bhopLoop:Disconnect()
+        bhopLoop = nil
+    end
 
-    if getgenv().BHopEnabled and currentHum and currentHum.Health > 0 then
-        bhopConn = currentHum.StateChanged:Connect(function(_, newState)
-            if newState == Enum.HumanoidStateType.Landed 
-                and bhopSpacePressed 
-                and getgenv().BHopEnabled 
-                and currentHum 
-                and currentHum.Health > 0 then
-                currentHum:ChangeState(Enum.HumanoidStateType.Jumping)
+    if getgenv().BHopEnabled then
+        bhopLoop = RunService.Heartbeat:Connect(function()
+            if not getgenv().BHopEnabled then
+                if bhopLoop then
+                    bhopLoop:Disconnect()
+                    bhopLoop = nil
+                end
+                return
+            end
+            
+            if bhopSpacePressed and currentHum and currentHum.Health > 0 then
+                local currentTime = tick()
+                local state = currentHum:GetState()
+                
+                -- Zemin kontrolü
+                if isGrounded() and not bhopDebounce then
+                    if currentTime - lastJumpTime >= bhopRate then
+                        bhopDebounce = true
+                        lastJumpTime = currentTime
+                        
+                        task.spawn(function()
+                            pcall(function()
+                                -- Rampa boost uygula
+                                applyRampBoost()
+                                
+                                -- Zıpla
+                                currentHum:ChangeState(Enum.HumanoidStateType.Jumping)
+                            end)
+                            
+                            task.wait(0.05)
+                            bhopDebounce = false
+                        end)
+                    end
+                end
+                
+                -- Havadayken momentum koru
+                if state == Enum.HumanoidStateType.Freefall then
+                    local velocity = currentRoot.AssemblyLinearVelocity
+                    if velocity.Magnitude > 20 then
+                        currentRoot.AssemblyLinearVelocity = Vector3.new(
+                            velocity.X * 0.99,
+                            velocity.Y,
+                            velocity.Z * 0.99
+                        )
+                    end
+                end
             end
         end)
     end
@@ -317,7 +465,8 @@ local function applyMovementSettings(char)
     end
 
     setupInfiniteJump()
-    setupBHop()                      
+    setupBHop()
+    setupAirStrafe()
 
     local diedConn = hum.Died:Connect(function()
         currentHum = nil
@@ -325,7 +474,8 @@ local function applyMovementSettings(char)
         if flying then stopFly() end
         stopNoclip()
         if jumpRequestConn then jumpRequestConn:Disconnect() jumpRequestConn = nil end
-        if bhopConn then bhopConn:Disconnect() bhopConn = nil end
+        if bhopLoop then bhopLoop:Disconnect() bhopLoop = nil end
+        if airStrafeLoop then airStrafeLoop:Disconnect() airStrafeLoop = nil end
         for _, conn in ipairs(characterConnections) do pcall(function() conn:Disconnect() end) end
         table.clear(characterConnections)
     end)
@@ -371,7 +521,7 @@ end)
 
 --// ==================== UI (KAVO) ====================
 local Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/xHeptc/Kavo-UI-Library/main/source.lua"))()
-local Window = Library.CreateLib("Kontrol Paneli", "DarkTheme")
+local Window = Library.CreateLib("EVADE OPTIMIZED", "DarkTheme")
 
 -- Ana hareket ayarları sekmesi
 local Tab = Window:NewTab("Ayarlar")
@@ -384,7 +534,7 @@ Sec:NewToggle("Hız Hilesi Aktif", "Hızı sabit tutar", function(state)
     end
 end)
 
-Sec:NewSlider("Hız Ayarı", "Karakter hızı (16-500)", 500, 16, function(s)
+Sec:NewSlider("Hız Ayarı", "Karakter hızı (16-80)", 80, 16, function(s)
     getgenv().WalkSpeedValue = s
     if currentHum and getgenv().SpeedEnabled then
         currentHum.WalkSpeed = s
@@ -411,7 +561,7 @@ Sec:NewToggle("Noclip", "Duvarlardan geçmeni sağlar", function(state)
     end
 end)
 
-Sec:NewToggle("Infinite Jump (B tuşu)", "Boşluğa basılı tutunca sürekli zıplar", function(state)
+Sec:NewToggle("Infinite Jump (B tuşu)", "B tuşu ile aç/kapa", function(state)
     getgenv().InfiniteJumpEnabled = state
     setupInfiniteJump()
 end)
@@ -421,7 +571,20 @@ Sec:NewToggle("Auto BunnyHop", "Boşluk tutarken zemine değdiğinde zıpla", fu
     setupBHop()
 end)
 
-Sec:NewToggle("Full Bright", "Tam parlaklık (gece/gündüz fark etmez)", function(state)
+Sec:NewSlider("BHop Hızı", "Saniyede kaç kez zıpla (3-10)", 10, 3, function(s)
+    bhopRate = 1 / s
+end)
+
+Sec:NewSlider("Ramp Boost", "Rampalarda hız çarpanı (1.0-2.0)", 20, 10, function(s)
+    rampBoostMultiplier = s / 10
+end)
+
+Sec:NewToggle("Air Strafe", "Havada WASD ile yön kontrolü (EVADE)", function(state)
+    getgenv().AirStrafeEnabled = state
+    setupAirStrafe()
+end)
+
+Sec:NewToggle("Full Bright", "Tam parlaklık", function(state)
     getgenv().FullBrightEnabled = state
     if state then
         applyFullBright()
@@ -430,7 +593,7 @@ Sec:NewToggle("Full Bright", "Tam parlaklık (gece/gündüz fark etmez)", functi
     end
 end)
 
-Sec:NewToggle("Vibrant Colors", "Renkleri canlandırır (doygunluk & kontrast)", function(state)
+Sec:NewToggle("Vibrant Colors", "Renkleri canlandırır", function(state)
     getgenv().VibrantColorsEnabled = state
     if state then
         applyVibrantColors()
@@ -443,13 +606,22 @@ Sec:NewSlider("Fly Hızı", "Uçuş hızı (20-200)", 200, 20, function(s)
     flyMaxSpeed = s
 end)
 
-Sec:NewLabel("F tuşu = Fly | B tuşu = Infinite Jump | Boşluk tut = BHop")
+Sec:NewLabel("━━━━━━━━━━━━━━━━━━━━━━")
+Sec:NewLabel("🎮 EVADE PRO TİPS:")
+Sec:NewLabel("• Hız: 25-35 arası (optimal)")
+Sec:NewLabel("• BHop: 6-7 (en iyi rampa)")
+Sec:NewLabel("• Ramp Boost: 1.3-1.5x")
+Sec:NewLabel("• Air Strafe: AÇIK (havada WASD)")
+Sec:NewLabel("• Anti-Slide: KAPALI (momentum)")
+Sec:NewLabel("━━━━━━━━━━━━━━━━━━━━━━")
+Sec:NewLabel("F = Fly | B = Infinite Jump")
+Sec:NewLabel("Space (Tut) = BunnyHop + Ramp Boost")
 
-Sec:NewKeybind("Menüyü Gizle/Göster", "Sağ Alt", Enum.KeyCode.RightControl, function()
+Sec:NewKeybind("Menüyü Gizle/Göster", "Sağ Ctrl", Enum.KeyCode.RightControl, function()
     Library:ToggleUI()
 end)
 
-Sec:NewButton("❌ Scripti ve Menüyü Tamamen Kapat", "Tüm hileleri siler ve normale döndürür", function()
+Sec:NewButton("❌ Scripti Tamamen Kapat", "Tüm hileleri siler", function()
     unloadScript()
 end)
 
@@ -538,13 +710,15 @@ function unloadScript()
     if flying then stopFly() end
     stopNoclip()
     if jumpRequestConn then jumpRequestConn:Disconnect() jumpRequestConn = nil end
-    if bhopConn then bhopConn:Disconnect() bhopConn = nil end
+    if bhopLoop then bhopLoop:Disconnect() bhopLoop = nil end
+    if airStrafeLoop then airStrafeLoop:Disconnect() airStrafeLoop = nil end
 
     getgenv().SpeedEnabled = false
     getgenv().AntiSlide = false
     getgenv().NoclipEnabled = false
     getgenv().InfiniteJumpEnabled = false
     getgenv().BHopEnabled = false
+    getgenv().AirStrafeEnabled = false
     getgenv().FullBrightEnabled = false
     revertFullBright()
     getgenv().VibrantColorsEnabled = false
@@ -585,4 +759,5 @@ end
 
 charAddedConn = player.CharacterAdded:Connect(setupCharacter)
 
-print("✅ Tüm özellikler yüklendi! (F=Fly | B=Infinite Jump | Boşluk=BHop | UI=Vibrant Colors | Full Bright eklendi)")
+print("✅ EVADE OPTIMIZED - Tüm özellikler yüklendi!")
+print("🎮 Pro Settings: Speed 30 | BHop 6.6/s | Ramp 1.35x | Air Strafe ON")
